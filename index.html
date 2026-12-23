@@ -88,7 +88,6 @@ function buildProgram(vsSrc, fsSrc) {
   return prog;
 }
 
-// Fallback pass-through shader so screenshot_2.png renders immediately
 function initDefaultProgram() {
   const vs = `#version 300 es
     in vec4 a_position;
@@ -171,15 +170,16 @@ async function loadCoz(filename) {
     const res = await fetch('./' + encodeURI(filename));
     if (!res.ok) throw new Error(`HTTP ${res.status}: "${filename}" not found in repo.`);
     const buffer = await res.arrayBuffer();
-    let rawText = await readFirstZipEntryAsText(buffer);
+    const rawText = await readFirstZipEntryAsText(buffer);
 
-    // Auto-detect plain JSON vs Base64-encoded JSON
-    const braceIdx = rawText.indexOf('{');
-    if (braceIdx !== -1 && braceIdx < 10) {
-      sceneData = JSON.parse(rawText.slice(braceIdx));
+    // Skip the 2-byte "CO" prefix and decode the Base64 JSON starting at "eyJ"
+    const b64Start = rawText.indexOf('eyJ');
+    if (b64Start !== -1) {
+      const b64Clean = rawText.slice(b64Start).replace(/[^A-Za-z0-9+/=]/g, '');
+      sceneData = JSON.parse(atob(b64Clean));
     } else {
-      const decoded = atob(rawText.trim());
-      sceneData = JSON.parse(decoded.slice(decoded.indexOf('{')));
+      const braceIdx = rawText.indexOf('{');
+      sceneData = JSON.parse(rawText.slice(braceIdx));
     }
 
     setupCozShader(sceneData);
@@ -312,3 +312,4 @@ canvas.addEventListener('pointerdown', (e) => {
 </script>
 </body>
 </html>
+
