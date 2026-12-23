@@ -3,72 +3,103 @@
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0, user-scalable=no" />
-  <title>Ripple Effect</title>
+  <title>ColorOS Ripple Shader Test</title>
   <style>
     * { margin: 0; padding: 0; box-sizing: border-box; }
-    body, html { width: 100%; height: 100%; background: #000; overflow: hidden; font-family: sans-serif; }
+    body, html { width: 100%; height: 100%; background: #111; overflow: hidden; font-family: sans-serif; color: #fff; }
     canvas { display: block; width: 100vw; height: 100vh; touch-action: none; cursor: pointer; }
-    #err { position: fixed; top: 10px; left: 10px; right: 10px; background: rgba(180,0,0,0.9); color: #fff; padding: 10px 14px; border-radius: 6px; font-size: 13px; display: none; z-index: 20; word-break: break-word; }
+    #hud {
+      position: fixed; top: 10px; left: 10px; right: 10px; z-index: 20;
+      background: rgba(0, 0, 0, 0.78); padding: 8px 12px; border-radius: 8px;
+      font-size: 13px; display: flex; flex-wrap: wrap; gap: 10px; align-items: center;
+    }
+    select { background: #222; color: #fff; border: 1px solid #555; padding: 4px 8px; border-radius: 4px; }
+    #status { color: #8f8; word-break: break-word; }
+    #status.err { color: #ff6b6b; font-weight: bold; }
   </style>
 </head>
 <body>
-  <div id="err"></div>
+  <div id="hud">
+    <select id="cozSelect">
+      <option value="ripple_update_density_001.coz">ripple_update_density_001.coz</option>
+      <option value="WaterRipple Animation.coz">WaterRipple Animation.coz</option>
+    </select>
+    <span id="status">Starting...</span>
+  </div>
   <canvas id="glCanvas"></canvas>
 
 <script>
-const COZ_FILE = 'ripple_update_density_001.coz';
 const BG_CANDIDATES = ['screenshot_2.png', 'Screenshot_2.png', 'screenshot_2.PNG', 'Screenshot_2.PNG'];
-
 const canvas = document.getElementById('glCanvas');
 const gl = canvas.getContext('webgl2');
-const errBox = document.getElementById('err');
+const cozSelect = document.getElementById('cozSelect');
+const statusEl = document.getElementById('status');
 
-let program, vao, bgTexture, sceneData;
+let program = null, vao = null, bgTexture = null, sceneData = null;
 let startTime = performance.now();
 let rippleCenter = [0.5, 0.5];
 let uniforms = {};
 let usesInvertedY = false;
+let animId = null;
 
-function showError(msg) {
-  errBox.style.display = 'block';
-  errBox.textContent = msg;
-  console.error(msg);
+function setStatus(msg, isError = false) {
+  statusEl.textContent = msg;
+  statusEl.className = isError ? 'err' : '';
 }
 
-// Full ZIP Central Directory reader (handles data descriptors / streaming ZIPs)
+function initPlaceholderTexture() {
+  const tex = gl.createTexture();
+  gl.bindTexture(gl.TEXTURE_2D, tex);
+  gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, 1, 1, 0, gl.RGBA, gl.UNSIGNED_BYTE, new Uint8Array([30, 70, 130, 255]));
+  gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.LINEAR);
+  gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.LINEAR);
+  gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE);
+  gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
+  return tex;
+}
+
+function loadBackgroundImage(urls) {
+  let idx = 0;
+  function tryNext() {
+    if (idx >= urls.length) {
+      setStatus(`Image not found (${urls[0]}). Using solid blue background.`, true);
+      return;
+    }
+    const img = new Image();
+    img.onload = () => {
+      gl.bindTexture(gl.TEXTURE_2D, bgTexture);
+      gl.pixelStorei(gl.UNPACK_FLIP_Y_WEBGL, true);
+      gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, gl.RGBA, gl.UNSIGNED_BYTE, img);
+      setStatus(`Loaded ${urls[idx]} + ${cozSelect.value}. Tap anywhere!`);
+    };
+    img.onerror = () => { idx++; tryNext(); };
+    img.src = './' + urls[idx];
+  }
+  tryNext();
+}
+
 async function readFirstZipEntryAsText(arrayBuffer) {
   const view = new DataView(arrayBuffer);
   const bytes = new Uint8Array(arrayBuffer);
-
-  // Locate End of Central Directory record (0x06054b50) from end of file
   let eocdOffset = -1;
   for (let i = bytes.length - 22; i >= Math.max(0, bytes.length - 65557); i--) {
-    if (view.getUint32(i, true) === 0x06054b50) {
-      eocdOffset = i;
-      break;
-    }
+    if (view.getUint32(i, true) === 0x06054b50) { eocdOffset = i; break; }
   }
-  if (eocdOffset === -1) throw new Error("Invalid .coz / ZIP: EOCD not found");
+  if (eocdOffset === -1) throw new Error("ZIP EOCD header missing in .coz");
 
   const cdOffset = view.getUint32(eocdOffset + 16, true);
-  if (view.getUint32(cdOffset, true) !== 0x02014b50) {
-    throw new Error("Invalid .coz / ZIP: Central Directory header not found");
-  }
+  if (view.getUint32(cdOffset, true) !== 0x02014b50) throw new Error("ZIP Central Directory missing");
 
-  // Read true compression & compressed size from Central Directory
   const compression = view.getUint16(cdOffset + 10, true);
   const compressedSize = view.getUint32(cdOffset + 20, true);
   const localHeaderOffset = view.getUint32(cdOffset + 42, true);
-
-  // Read variable name/extra lengths from Local File Header
   const localNameLen = view.getUint16(localHeaderOffset + 26, true);
   const localExtraLen = view.getUint16(localHeaderOffset + 28, true);
   const dataOffset = localHeaderOffset + 30 + localNameLen + localExtraLen;
   const compressedBytes = new Uint8Array(arrayBuffer, dataOffset, compressedSize);
 
-  if (compression === 0) {
-    return new TextDecoder().decode(compressedBytes);
-  } else if (compression === 8) {
+  if (compression === 0) return new TextDecoder().decode(compressedBytes);
+  if (compression === 8) {
     const ds = new DecompressionStream('deflate-raw');
     const writer = ds.writable.getWriter();
     writer.write(compressedBytes);
@@ -79,78 +110,33 @@ async function readFirstZipEntryAsText(arrayBuffer) {
   throw new Error("Unsupported ZIP compression: " + compression);
 }
 
-window.addEventListener('DOMContentLoaded', async () => {
-  if (!gl) {
-    showError("WebGL2 is not supported in this browser.");
-    return;
-  }
-
+async function loadCoz(filename) {
   try {
-    bgTexture = await loadImageTextureWithFallback(BG_CANDIDATES);
-    const res = await fetch('./' + encodeURI(COZ_FILE));
-    if (!res.ok) throw new Error(`Could not fetch "./${COZ_FILE}" (HTTP ${res.status}). Check exact filename casing on GitHub.`);
+    setStatus(`Fetching ${filename}...`);
+    const res = await fetch('./' + encodeURI(filename));
+    if (!res.ok) throw new Error(`HTTP ${res.status}: Could not find "${filename}" in repo root.`);
     const buffer = await res.arrayBuffer();
     const base64Str = await readFirstZipEntryAsText(buffer);
     sceneData = JSON.parse(atob(base64Str.trim()));
-    initWebGL(sceneData);
+    setupShader(sceneData);
+    setStatus(`Running ${filename}. Tap anywhere to ripple!`);
   } catch (err) {
-    showError(err.message);
+    setStatus(err.message, true);
   }
-});
-
-window.addEventListener('pointerdown', (e) => {
-  const rect = canvas.getBoundingClientRect();
-  const normX = (e.clientX - rect.left) / rect.width;
-  const normY = (e.clientY - rect.top) / rect.height;
-  rippleCenter = [normX, usesInvertedY ? normY : 1.0 - normY];
-  startTime = performance.now();
-});
-
-function loadImageTextureWithFallback(urls) {
-  return new Promise((resolve) => {
-    const tex = gl.createTexture();
-    gl.bindTexture(gl.TEXTURE_2D, tex);
-    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.LINEAR);
-    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.LINEAR);
-    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE);
-    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
-
-    let idx = 0;
-    function tryNext() {
-      if (idx >= urls.length) {
-        showError(`Could not load background image (tried: ${urls.join(', ')}). Check exact filename casing in GitHub.`);
-        gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, 1, 1, 0, gl.RGBA, gl.UNSIGNED_BYTE, new Uint8Array([40, 80, 140, 255]));
-        resolve(tex);
-        return;
-      }
-      const img = new Image();
-      img.onload = () => {
-        gl.bindTexture(gl.TEXTURE_2D, tex);
-        gl.pixelStorei(gl.UNPACK_FLIP_Y_WEBGL, true);
-        gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, gl.RGBA, gl.UNSIGNED_BYTE, img);
-        resolve(tex);
-      };
-      img.onerror = () => {
-        idx++;
-        tryNext();
-      };
-      img.src = './' + urls[idx];
-    }
-    tryNext();
-  });
 }
-
 function compileShader(type, source) {
   const shader = gl.createShader(type);
   gl.shaderSource(shader, source);
   gl.compileShader(shader);
   if (!gl.getShaderParameter(shader, gl.COMPILE_STATUS)) {
-    throw new Error("Shader error: " + gl.getShaderInfoLog(shader));
+    throw new Error("GLSL Error: " + gl.getShaderInfoLog(shader));
   }
   return shader;
 }
 
-function initWebGL(data) {
+function setupShader(data) {
+  if (program) gl.deleteProgram(program);
+
   const renderPass = data.layers[0].render[0];
   usesInvertedY = renderPass.fs.includes('1.0 - uRippleSource.y');
 
@@ -161,18 +147,25 @@ function initWebGL(data) {
   gl.attachShader(program, vs);
   gl.attachShader(program, fs);
   gl.linkProgram(program);
+  if (!gl.getProgramParameter(program, gl.LINK_STATUS)) {
+    throw new Error("Program Link Error: " + gl.getProgramInfoLog(program));
+  }
 
-  const quadVerts = new Float32Array([
-    -1, -1, 0, 1,   0, 0,
-     1, -1, 0, 1,   1, 0,
-    -1,  1, 0, 1,   0, 1,
-     1,  1, 0, 1,   1, 1,
-  ]);
-  vao = gl.createVertexArray();
-  gl.bindVertexArray(vao);
-  const vbo = gl.createBuffer();
-  gl.bindBuffer(gl.ARRAY_BUFFER, vbo);
-  gl.bufferData(gl.ARRAY_BUFFER, quadVerts, gl.STATIC_DRAW);
+  if (!vao) {
+    const quadVerts = new Float32Array([
+      -1, -1, 0, 1,   0, 0,
+       1, -1, 0, 1,   1, 0,
+      -1,  1, 0, 1,   0, 1,
+       1,  1, 0, 1,   1, 1,
+    ]);
+    vao = gl.createVertexArray();
+    gl.bindVertexArray(vao);
+    const vbo = gl.createBuffer();
+    gl.bindBuffer(gl.ARRAY_BUFFER, vbo);
+    gl.bufferData(gl.ARRAY_BUFFER, quadVerts, gl.STATIC_DRAW);
+  } else {
+    gl.bindVertexArray(vao);
+  }
 
   const posLoc = gl.getAttribLocation(program, 'a_position');
   const texLoc = gl.getAttribLocation(program, 'a_texCoord');
@@ -189,7 +182,7 @@ function initWebGL(data) {
   }
 
   startTime = performance.now();
-  requestAnimationFrame(renderLoop);
+  if (!animId) animId = requestAnimationFrame(renderLoop);
 }
 
 function cubicBezier(p1x, p1y, p2x, p2y, t) {
@@ -240,41 +233,61 @@ function evaluateAnimators(elapsedSec) {
 }
 
 function renderLoop(now) {
-  if (!program) return;
+  if (program) {
+    if (canvas.width !== window.innerWidth || canvas.height !== window.innerHeight) {
+      canvas.width = window.innerWidth;
+      canvas.height = window.innerHeight;
+    }
 
-  if (canvas.width !== window.innerWidth || canvas.height !== window.innerHeight) {
-    canvas.width = window.innerWidth;
-    canvas.height = window.innerHeight;
+    gl.viewport(0, 0, canvas.width, canvas.height);
+    gl.useProgram(program);
+    gl.bindVertexArray(vao);
+
+    const elapsedSec = (now - startTime) / 1000.0;
+    const activeUniforms = evaluateAnimators(elapsedSec);
+
+    activeUniforms.u_resolution = [canvas.width, canvas.height];
+    activeUniforms.u_time = elapsedSec;
+    activeUniforms.uRippleSource = rippleCenter;
+    activeUniforms.u_density = (canvas.width / 1080) * (uniforms.u_density || 3.0);
+
+    gl.activeTexture(gl.TEXTURE0);
+    gl.bindTexture(gl.TEXTURE_2D, bgTexture);
+
+    const texLoc = gl.getUniformLocation(program, 'u_input') || gl.getUniformLocation(program, 'u_bg');
+    if (texLoc) gl.uniform1i(texLoc, 0);
+
+    for (const [name, val] of Object.entries(activeUniforms)) {
+      const loc = gl.getUniformLocation(program, name);
+      if (!loc) continue;
+      if (Array.isArray(val)) gl.uniform2f(loc, val[0], val[1]);
+      else gl.uniform1f(loc, val);
+    }
+
+    gl.drawArrays(gl.TRIANGLE_STRIP, 0, 4);
   }
-
-  gl.viewport(0, 0, canvas.width, canvas.height);
-  gl.useProgram(program);
-  gl.bindVertexArray(vao);
-
-  const elapsedSec = (now - startTime) / 1000.0;
-  const activeUniforms = evaluateAnimators(elapsedSec);
-
-  activeUniforms.u_resolution = [canvas.width, canvas.height];
-  activeUniforms.u_time = elapsedSec;
-  activeUniforms.uRippleSource = rippleCenter;
-  activeUniforms.u_density = (canvas.width / 1080) * (uniforms.u_density || 3.0);
-
-  gl.activeTexture(gl.TEXTURE0);
-  gl.bindTexture(gl.TEXTURE_2D, bgTexture);
-
-  const texLoc = gl.getUniformLocation(program, 'u_input') || gl.getUniformLocation(program, 'u_bg');
-  if (texLoc) gl.uniform1i(texLoc, 0);
-
-  for (const [name, val] of Object.entries(activeUniforms)) {
-    const loc = gl.getUniformLocation(program, name);
-    if (!loc) continue;
-    if (Array.isArray(val)) gl.uniform2f(loc, val[0], val[1]);
-    else gl.uniform1f(loc, val);
-  }
-
-  gl.drawArrays(gl.TRIANGLE_STRIP, 0, 4);
-  requestAnimationFrame(renderLoop);
+  animId = requestAnimationFrame(renderLoop);
 }
+
+window.addEventListener('DOMContentLoaded', () => {
+  if (!gl) {
+    setStatus("WebGL2 not supported on this device.", true);
+    return;
+  }
+  bgTexture = initPlaceholderTexture();
+  loadBackgroundImage(BG_CANDIDATES);
+  loadCoz(cozSelect.value);
+});
+
+cozSelect.addEventListener('change', () => loadCoz(cozSelect.value));
+
+canvas.addEventListener('pointerdown', (e) => {
+  const rect = canvas.getBoundingClientRect();
+  const normX = (e.clientX - rect.left) / rect.width;
+  const normY = (e.clientY - rect.top) / rect.height;
+  rippleCenter = [normX, usesInvertedY ? normY : 1.0 - normY];
+  startTime = performance.now();
+});
 </script>
 </body>
 </html>
