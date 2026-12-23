@@ -8,7 +8,7 @@
     * { margin: 0; padding: 0; box-sizing: border-box; }
     body, html { width: 100%; height: 100%; background: #000; overflow: hidden; font-family: sans-serif; }
     canvas { display: block; width: 100vw; height: 100vh; touch-action: none; cursor: pointer; }
-    #err { position: fixed; top: 10px; left: 10px; right: 10px; background: rgba(180,0,0,0.85); color: #fff; padding: 10px 14px; border-radius: 6px; font-size: 14px; display: none; z-index: 20; }
+    #err { position: fixed; top: 10px; left: 10px; right: 10px; background: rgba(180,0,0,0.9); color: #fff; padding: 10px 14px; border-radius: 6px; font-size: 13px; display: none; z-index: 20; word-break: break-word; }
   </style>
 </head>
 <body>
@@ -17,7 +17,7 @@
 
 <script>
 const COZ_FILE = 'ripple_update_density_001.coz';
-const BG_IMAGE = 'screenshot_2.png';
+const BG_CANDIDATES = ['screenshot_2.png', 'Screenshot_2.png', 'screenshot_2.PNG', 'Screenshot_2.PNG'];
 
 const canvas = document.getElementById('glCanvas');
 const gl = canvas.getContext('webgl2');
@@ -35,17 +35,35 @@ function showError(msg) {
   console.error(msg);
 }
 
-// Built-in zero-dependency ZIP reader (reads first entry in .coz)
+// Full ZIP Central Directory reader (handles data descriptors / streaming ZIPs)
 async function readFirstZipEntryAsText(arrayBuffer) {
   const view = new DataView(arrayBuffer);
-  if (view.getUint32(0, true) !== 0x04034b50) {
-    throw new Error("Invalid .coz / ZIP header");
+  const bytes = new Uint8Array(arrayBuffer);
+
+  // Locate End of Central Directory record (0x06054b50) from end of file
+  let eocdOffset = -1;
+  for (let i = bytes.length - 22; i >= Math.max(0, bytes.length - 65557); i--) {
+    if (view.getUint32(i, true) === 0x06054b50) {
+      eocdOffset = i;
+      break;
+    }
   }
-  const compression = view.getUint16(8, true);
-  const compressedSize = view.getUint32(18, true);
-  const nameLen = view.getUint16(26, true);
-  const extraLen = view.getUint16(28, true);
-  const dataOffset = 30 + nameLen + extraLen;
+  if (eocdOffset === -1) throw new Error("Invalid .coz / ZIP: EOCD not found");
+
+  const cdOffset = view.getUint32(eocdOffset + 16, true);
+  if (view.getUint32(cdOffset, true) !== 0x02014b50) {
+    throw new Error("Invalid .coz / ZIP: Central Directory header not found");
+  }
+
+  // Read true compression & compressed size from Central Directory
+  const compression = view.getUint16(cdOffset + 10, true);
+  const compressedSize = view.getUint32(cdOffset + 20, true);
+  const localHeaderOffset = view.getUint32(cdOffset + 42, true);
+
+  // Read variable name/extra lengths from Local File Header
+  const localNameLen = view.getUint16(localHeaderOffset + 26, true);
+  const localExtraLen = view.getUint16(localHeaderOffset + 28, true);
+  const dataOffset = localHeaderOffset + 30 + localNameLen + localExtraLen;
   const compressedBytes = new Uint8Array(arrayBuffer, dataOffset, compressedSize);
 
   if (compression === 0) {
@@ -58,7 +76,7 @@ async function readFirstZipEntryAsText(arrayBuffer) {
     const outBuffer = await new Response(ds.readable).arrayBuffer();
     return new TextDecoder().decode(outBuffer);
   }
-  throw new Error("Unsupported ZIP compression method: " + compression);
+  throw new Error("Unsupported ZIP compression: " + compression);
 }
 
 window.addEventListener('DOMContentLoaded', async () => {
@@ -66,15 +84,11 @@ window.addEventListener('DOMContentLoaded', async () => {
     showError("WebGL2 is not supported in this browser.");
     return;
   }
-  if (window.location.protocol === 'file:') {
-    showError("Browser blocked loading .coz over file://. Open this folder using a local server (e.g., python -m http.server 8000 or VS Code Live Server).");
-    return;
-  }
 
   try {
-    bgTexture = await loadImageTexture(BG_IMAGE);
-    const res = await fetch(encodeURI(COZ_FILE));
-    if (!res.ok) throw new Error(`Could not find "${COZ_FILE}" in root folder (HTTP ${res.status})`);
+    bgTexture = await loadImageTextureWithFallback(BG_CANDIDATES);
+    const res = await fetch('./' + encodeURI(COZ_FILE));
+    if (!res.ok) throw new Error(`Could not fetch "./${COZ_FILE}" (HTTP ${res.status}). Check exact filename casing on GitHub.`);
     const buffer = await res.arrayBuffer();
     const base64Str = await readFirstZipEntryAsText(buffer);
     sceneData = JSON.parse(atob(base64Str.trim()));
@@ -92,7 +106,7 @@ window.addEventListener('pointerdown', (e) => {
   startTime = performance.now();
 });
 
-function loadImageTexture(url) {
+function loadImageTextureWithFallback(urls) {
   return new Promise((resolve) => {
     const tex = gl.createTexture();
     gl.bindTexture(gl.TEXTURE_2D, tex);
@@ -101,19 +115,28 @@ function loadImageTexture(url) {
     gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE);
     gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
 
-    const img = new Image();
-    img.onload = () => {
-      gl.bindTexture(gl.TEXTURE_2D, tex);
-      gl.pixelStorei(gl.UNPACK_FLIP_Y_WEBGL, true);
-      gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, gl.RGBA, gl.UNSIGNED_BYTE, img);
-      resolve(tex);
-    };
-    img.onerror = () => {
-      showError(`Warning: Could not load "${url}". Make sure the filename and extension match exactly.`);
-      gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, 1, 1, 0, gl.RGBA, gl.UNSIGNED_BYTE, new Uint8Array([40, 80, 140, 255]));
-      resolve(tex);
-    };
-    img.src = url;
+    let idx = 0;
+    function tryNext() {
+      if (idx >= urls.length) {
+        showError(`Could not load background image (tried: ${urls.join(', ')}). Check exact filename casing in GitHub.`);
+        gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, 1, 1, 0, gl.RGBA, gl.UNSIGNED_BYTE, new Uint8Array([40, 80, 140, 255]));
+        resolve(tex);
+        return;
+      }
+      const img = new Image();
+      img.onload = () => {
+        gl.bindTexture(gl.TEXTURE_2D, tex);
+        gl.pixelStorei(gl.UNPACK_FLIP_Y_WEBGL, true);
+        gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, gl.RGBA, gl.UNSIGNED_BYTE, img);
+        resolve(tex);
+      };
+      img.onerror = () => {
+        idx++;
+        tryNext();
+      };
+      img.src = './' + urls[idx];
+    }
+    tryNext();
   });
 }
 
