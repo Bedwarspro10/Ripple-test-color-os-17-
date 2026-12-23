@@ -2,33 +2,24 @@
 <html lang="en">
 <head>
   <meta charset="UTF-8" />
-  <title>Direct .coz Ripple Renderer</title>
+  <meta name="viewport" content="width=device-width, initial-scale=1.0, user-scalable=no" />
+  <title>Ripple Effect</title>
   <style>
-    body { margin: 0; background: #000; overflow: hidden; font-family: sans-serif; color: #fff; }
-    #bar { position: fixed; top: 12px; left: 12px; z-index: 10; background: rgba(0,0,0,0.75); padding: 8px 12px; border-radius: 8px; display: flex; gap: 10px; align-items: center; }
-    select { background: #222; color: #fff; border: 1px solid #444; padding: 5px 8px; border-radius: 4px; cursor: pointer; }
-    canvas { display: block; width: 100vw; height: 100vh; cursor: pointer; }
+    * { margin: 0; padding: 0; box-sizing: border-box; }
+    body, html { width: 100%; height: 100%; background: #000; overflow: hidden; }
+    canvas { display: block; width: 100vw; height: 100vh; touch-action: none; cursor: pointer; }
   </style>
   <script src="https://cloudflare.com"></script>
 </head>
 <body>
-  <div id="bar">
-    <label for="fileSelect">Effect:</label>
-    <select id="fileSelect"></select>
-    <span id="status" style="font-size: 0.85em; color: #aaa;">Click anywhere to ripple</span>
-  </div>
   <canvas id="glCanvas"></canvas>
 
 <script>
-const COZ_FILES = [
-  'ripple_update_density_001.coz',
-  'WaterRipple Animation.coz'
-];
+const COZ_FILE = 'ripple_update_density_001.coz';
+const BG_IMAGE = 'screenshot_2.png';
 
 const canvas = document.getElementById('glCanvas');
 const gl = canvas.getContext('webgl2');
-const fileSelect = document.getElementById('fileSelect');
-const statusEl = document.getElementById('status');
 
 let program, vao, bgTexture, sceneData;
 let startTime = performance.now();
@@ -36,34 +27,23 @@ let rippleCenter = [0.5, 0.5];
 let uniforms = {};
 let usesInvertedY = false;
 
-COZ_FILES.forEach((name) => {
-  const opt = document.createElement('option');
-  opt.value = name;
-  opt.textContent = name;
-  fileSelect.appendChild(opt);
-});
-
-fileSelect.addEventListener('change', () => loadCozFile(fileSelect.value));
-window.addEventListener('DOMContentLoaded', () => loadCozFile(COZ_FILES[0]));
-
-async function loadCozFile(filename) {
+window.addEventListener('DOMContentLoaded', async () => {
   try {
-    statusEl.textContent = `Loading ${filename}...`;
-    const res = await fetch(encodeURI(filename));
-    if (!res.ok) throw new Error(`Could not find "${filename}" in this folder`);
+    bgTexture = await loadImageTexture(BG_IMAGE);
+    const res = await fetch(encodeURI(COZ_FILE));
+    if (!res.ok) throw new Error(`Failed to load ${COZ_FILE}`);
     const buffer = await res.arrayBuffer();
     const zip = await JSZip.loadAsync(buffer);
     const base64Str = await zip.file("data").async("string");
     sceneData = JSON.parse(atob(base64Str.trim()));
     initWebGL(sceneData);
-    statusEl.textContent = "Click or tap anywhere to ripple";
   } catch (err) {
-    statusEl.textContent = err.message;
-    console.error(err);
+    console.error("Setup error:", err);
   }
-}
+});
 
-canvas.addEventListener('pointerdown', (e) => {
+// Trigger ripple on click or touch anywhere on screen
+window.addEventListener('pointerdown', (e) => {
   const rect = canvas.getBoundingClientRect();
   const normX = (e.clientX - rect.left) / rect.width;
   const normY = (e.clientY - rect.top) / rect.height;
@@ -71,37 +51,29 @@ canvas.addEventListener('pointerdown', (e) => {
   startTime = performance.now();
 });
 
-function createBackgroundTexture() {
-  const texCanvas = document.createElement('canvas');
-  texCanvas.width = 1080;
-  texCanvas.height = 2400;
-  const ctx = texCanvas.getContext('2d');
+function loadImageTexture(url) {
+  return new Promise((resolve) => {
+    const tex = gl.createTexture();
+    gl.bindTexture(gl.TEXTURE_2D, tex);
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.LINEAR);
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.LINEAR);
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE);
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
 
-  const grad = ctx.createLinearGradient(0, 0, 1080, 2400);
-  grad.addColorStop(0, '#1e3c72');
-  grad.addColorStop(0.5, '#2a5298');
-  grad.addColorStop(1, '#ff7e5f');
-  ctx.fillStyle = grad;
-  ctx.fillRect(0, 0, 1080, 2400);
-
-  ctx.strokeStyle = 'rgba(255,255,255,0.25)';
-  ctx.lineWidth = 4;
-  for (let x = 0; x < 1080; x += 90) {
-    ctx.beginPath(); ctx.moveTo(x, 0); ctx.lineTo(x, 2400); ctx.stroke();
-  }
-  for (let y = 0; y < 2400; y += 90) {
-    ctx.beginPath(); ctx.moveTo(0, y); ctx.lineTo(1080, y); ctx.stroke();
-  }
-
-  const tex = gl.createTexture();
-  gl.bindTexture(gl.TEXTURE_2D, tex);
-  gl.pixelStorei(gl.UNPACK_FLIP_Y_WEBGL, true);
-  gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, gl.RGBA, gl.UNSIGNED_BYTE, texCanvas);
-  gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.LINEAR);
-  gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.LINEAR);
-  gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE);
-  gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
-  return tex;
+    const img = new Image();
+    img.onload = () => {
+      gl.bindTexture(gl.TEXTURE_2D, tex);
+      gl.pixelStorei(gl.UNPACK_FLIP_Y_WEBGL, true);
+      gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, gl.RGBA, gl.UNSIGNED_BYTE, img);
+      resolve(tex);
+    };
+    img.onerror = () => {
+      console.warn(`Could not load ${url}, using fallback texture.`);
+      gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, 1, 1, 0, gl.RGBA, gl.UNSIGNED_BYTE, new Uint8Array([30, 60, 114, 255]));
+      resolve(tex);
+    };
+    img.src = url;
+  });
 }
 
 function compileShader(type, source) {
@@ -115,8 +87,6 @@ function compileShader(type, source) {
 }
 
 function initWebGL(data) {
-  if (program) gl.deleteProgram(program);
-
   const renderPass = data.layers[0].render[0];
   usesInvertedY = renderPass.fs.includes('1.0 - uRippleSource.y');
 
@@ -128,21 +98,17 @@ function initWebGL(data) {
   gl.attachShader(program, fs);
   gl.linkProgram(program);
 
-  if (!vao) {
-    const quadVerts = new Float32Array([
-      -1, -1, 0, 1,   0, 0,
-       1, -1, 0, 1,   1, 0,
-      -1,  1, 0, 1,   0, 1,
-       1,  1, 0, 1,   1, 1,
-    ]);
-    vao = gl.createVertexArray();
-    gl.bindVertexArray(vao);
-    const vbo = gl.createBuffer();
-    gl.bindBuffer(gl.ARRAY_BUFFER, vbo);
-    gl.bufferData(gl.ARRAY_BUFFER, quadVerts, gl.STATIC_DRAW);
-  } else {
-    gl.bindVertexArray(vao);
-  }
+  const quadVerts = new Float32Array([
+    -1, -1, 0, 1,   0, 0,
+     1, -1, 0, 1,   1, 0,
+    -1,  1, 0, 1,   0, 1,
+     1,  1, 0, 1,   1, 1,
+  ]);
+  vao = gl.createVertexArray();
+  gl.bindVertexArray(vao);
+  const vbo = gl.createBuffer();
+  gl.bindBuffer(gl.ARRAY_BUFFER, vbo);
+  gl.bufferData(gl.ARRAY_BUFFER, quadVerts, gl.STATIC_DRAW);
 
   const posLoc = gl.getAttribLocation(program, 'a_position');
   const texLoc = gl.getAttribLocation(program, 'a_texCoord');
@@ -158,7 +124,6 @@ function initWebGL(data) {
     uniforms[u.uniformName] = u.type === 'Vec2' ? [u.x, u.y] : u.value;
   }
 
-  if (!bgTexture) bgTexture = createBackgroundTexture();
   startTime = performance.now();
   requestAnimationFrame(renderLoop);
 }
@@ -200,7 +165,7 @@ function evaluateAnimators(elapsedSec) {
       const k0 = keys[i], k1 = keys[i + 1];
       if (elapsedSec >= k0.time && elapsedSec <= k1.time) {
         const localT = (elapsedSec - k0.time) / (k1.time - k0.time);
-        const [x1, y1, x2, y2] = k0.bezier ||;
+        const [x1, y1, x2, y2] = k0.bezier || [0.33, 0, 0.67, 1];
         const eased = cubicBezier(x1, y1, x2, y2, localT);
         current[uniformName] = k0.value + (k1.value - k0.value) * eased;
         break;
