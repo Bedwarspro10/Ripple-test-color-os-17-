@@ -6,12 +6,13 @@
   <title>Ripple Effect</title>
   <style>
     * { margin: 0; padding: 0; box-sizing: border-box; }
-    body, html { width: 100%; height: 100%; background: #000; overflow: hidden; }
+    body, html { width: 100%; height: 100%; background: #000; overflow: hidden; font-family: sans-serif; }
     canvas { display: block; width: 100vw; height: 100vh; touch-action: none; cursor: pointer; }
+    #err { position: fixed; top: 10px; left: 10px; right: 10px; background: rgba(180,0,0,0.85); color: #fff; padding: 10px 14px; border-radius: 6px; font-size: 14px; display: none; z-index: 20; }
   </style>
-  <script src="https://cloudflare.com"></script>
 </head>
 <body>
+  <div id="err"></div>
   <canvas id="glCanvas"></canvas>
 
 <script>
@@ -20,6 +21,7 @@ const BG_IMAGE = 'screenshot_2.png';
 
 const canvas = document.getElementById('glCanvas');
 const gl = canvas.getContext('webgl2');
+const errBox = document.getElementById('err');
 
 let program, vao, bgTexture, sceneData;
 let startTime = performance.now();
@@ -27,22 +29,61 @@ let rippleCenter = [0.5, 0.5];
 let uniforms = {};
 let usesInvertedY = false;
 
+function showError(msg) {
+  errBox.style.display = 'block';
+  errBox.textContent = msg;
+  console.error(msg);
+}
+
+// Built-in zero-dependency ZIP reader (reads first entry in .coz)
+async function readFirstZipEntryAsText(arrayBuffer) {
+  const view = new DataView(arrayBuffer);
+  if (view.getUint32(0, true) !== 0x04034b50) {
+    throw new Error("Invalid .coz / ZIP header");
+  }
+  const compression = view.getUint16(8, true);
+  const compressedSize = view.getUint32(18, true);
+  const nameLen = view.getUint16(26, true);
+  const extraLen = view.getUint16(28, true);
+  const dataOffset = 30 + nameLen + extraLen;
+  const compressedBytes = new Uint8Array(arrayBuffer, dataOffset, compressedSize);
+
+  if (compression === 0) {
+    return new TextDecoder().decode(compressedBytes);
+  } else if (compression === 8) {
+    const ds = new DecompressionStream('deflate-raw');
+    const writer = ds.writable.getWriter();
+    writer.write(compressedBytes);
+    writer.close();
+    const outBuffer = await new Response(ds.readable).arrayBuffer();
+    return new TextDecoder().decode(outBuffer);
+  }
+  throw new Error("Unsupported ZIP compression method: " + compression);
+}
+
 window.addEventListener('DOMContentLoaded', async () => {
+  if (!gl) {
+    showError("WebGL2 is not supported in this browser.");
+    return;
+  }
+  if (window.location.protocol === 'file:') {
+    showError("Browser blocked loading .coz over file://. Open this folder using a local server (e.g., python -m http.server 8000 or VS Code Live Server).");
+    return;
+  }
+
   try {
     bgTexture = await loadImageTexture(BG_IMAGE);
     const res = await fetch(encodeURI(COZ_FILE));
-    if (!res.ok) throw new Error(`Failed to load ${COZ_FILE}`);
+    if (!res.ok) throw new Error(`Could not find "${COZ_FILE}" in root folder (HTTP ${res.status})`);
     const buffer = await res.arrayBuffer();
-    const zip = await JSZip.loadAsync(buffer);
-    const base64Str = await zip.file("data").async("string");
+    const base64Str = await readFirstZipEntryAsText(buffer);
     sceneData = JSON.parse(atob(base64Str.trim()));
     initWebGL(sceneData);
   } catch (err) {
-    console.error("Setup error:", err);
+    showError(err.message);
   }
 });
 
-// Trigger ripple on click or touch anywhere on screen
 window.addEventListener('pointerdown', (e) => {
   const rect = canvas.getBoundingClientRect();
   const normX = (e.clientX - rect.left) / rect.width;
@@ -68,8 +109,8 @@ function loadImageTexture(url) {
       resolve(tex);
     };
     img.onerror = () => {
-      console.warn(`Could not load ${url}, using fallback texture.`);
-      gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, 1, 1, 0, gl.RGBA, gl.UNSIGNED_BYTE, new Uint8Array([30, 60, 114, 255]));
+      showError(`Warning: Could not load "${url}". Make sure the filename and extension match exactly.`);
+      gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, 1, 1, 0, gl.RGBA, gl.UNSIGNED_BYTE, new Uint8Array([40, 80, 140, 255]));
       resolve(tex);
     };
     img.src = url;
@@ -81,7 +122,7 @@ function compileShader(type, source) {
   gl.shaderSource(shader, source);
   gl.compileShader(shader);
   if (!gl.getShaderParameter(shader, gl.COMPILE_STATUS)) {
-    throw new Error(gl.getShaderInfoLog(shader));
+    throw new Error("Shader error: " + gl.getShaderInfoLog(shader));
   }
   return shader;
 }
